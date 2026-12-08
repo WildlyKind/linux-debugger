@@ -1,3 +1,5 @@
+Dbg
+ · C
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <elf.h>
@@ -9,6 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/personality.h>
+#include <sys/ptrace.h>
+#include <sys/types.h>
+#include <sys/user.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 typedef struct {
@@ -22,6 +29,7 @@ static Sym *syms;
 static size_t nsyms;
 static uint64_t load_bias;
 static int elf_pie;
+static const char *prog_path;
 
 static int sym_cmp(const void *a, const void *b)
 {
@@ -101,6 +109,405 @@ static int load_elf(const char *path)
     return 0;
 }
 
+static Sym *sym_by_name(const char *name)
+{
+    for (size_t i = 0; i < nsyms; i++)
+        if (strcmp(syms[i].name, name) == 0)
+            return &syms[i];
+    return NULL;
+}
+
+static Sym *sym_by_addr(uint64_t addr)
+{
+    for (size_t i = 0; i < nsyms; i++) {
+        uint64_t a = syms[i].addr + load_bias;
+        if (addr >= a && (addr < a + syms[i].size || (syms[i].size == 0 && addr == a)))
+            return &syms[i];
+    }
+    return NULL;
+}
+
+static const char *fmt_loc(uint64_t addr, char *buf, size_t n)
+{
+    Sym *s = sym_by_addr(addr);
+    if (!s)
+        snprintf(buf, n, "0x%llx", (unsigned long long)addr);
+    else if (addr == s->addr + load_bias)
+        snprintf(buf, n, "%s", s->name);
+    else
+        snprintf(buf, n, "%s+0x%llx", s->name, (unsigned long long)(addr - s->addr - load_bias));
+    return buf;
+}
+
+static pid_t pid;
+static int pending_sig;
+
+#define R(n) {#n, offsetof(struct user_regs_struct, n)}
+static const struct {
+    const char *name;
+    size_t off;
+} regtab[] = {R(rax), R(rbx), R(rcx), R(rdx), R(rsi), R(rdi), R(rbp), R(rsp),
+              R(r8),  R(r9),  R(r10), R(r11), R(r12), R(r13), R(r14), R(r15),
+              R(rip), R(eflags), R(cs), R(ss), R(ds), R(es), R(fs), R(gs),
+              R(fs_base), R(gs_base), R(orig_rax)};
+#define NREGS (sizeof(regtab) / sizeof(regtab[0]))
+
+static int get_regs(struct user_regs_struct *r)
+{
+    return ptrace(PTRACE_GETREGS, pid, 0, r);
+}
+static int set_regs(const struct user_regs_struct *r)
+{
+    return ptrace(PTRACE_SETREGS, pid, 0, r);
+}
+
+static int reg_index(const char *name)
+{
+    for (size_t i = 0; i < NREGS; i++)
+        if (strcmp(regtab[i].name, name) == 0)
+            return (int)i;
+    return -1;
+}
+static uint64_t *reg_ptr(struct user_regs_struct *r, int idx)
+{
+    return (uint64_t *)((char *)r + regtab[idx].off);
+}
+
+static int read_mem_raw(uint64_t addr, void *buf, size_t n)
+{
+    uint8_t *out = buf;
+    for (size_t i = 0; i < n;) {
+        uint64_t a = addr + i, al = a & ~7ULL;
+        errno = 0;
+        long w = ptrace(PTRACE_PEEKDATA, pid, (void *)al, 0);
+        if (errno)
+            return -1;
+        size_t off = a - al, c = 8 - off;
+        if (c > n - i)
+            c = n - i;
+        memcpy(out + i, (uint8_t *)&w + off, c);
+        i += c;
+    }
+    return 0;
+}
+
+static int write_mem_raw(uint64_t addr, const void *buf, size_t n)
+{
+    const uint8_t *in = buf;
+    for (size_t i = 0; i < n;) {
+        uint64_t a = addr + i, al = a & ~7ULL;
+        errno = 0;
+        long w = ptrace(PTRACE_PEEKDATA, pid, (void *)al, 0);
+        if (errno)
+            return -1;
+        size_t off = a - al, c = 8 - off;
+        if (c > n - i)
+            c = n - i;
+        memcpy((uint8_t *)&w + off, in + i, c);
+        if (ptrace(PTRACE_POKEDATA, pid, (void *)al, (void *)w) < 0)
+            return -1;
+        i += c;
+    }
+    return 0;
+}
+
+static int read_mem_user(uint64_t addr, void *buf, size_t n)
+{
+    return read_mem_raw(addr, buf, n);
+}
+
+static int write_mem_user(uint64_t addr, const uint8_t *data, size_t n)
+{
+    return write_mem_raw(addr, data, n);
+}
+
+static int alive(void)
+{
+    return pid != 0;
+}
+
+static uint64_t find_load_base(void)
+{
+    char path[64], line[PATH_MAX + 128], real[PATH_MAX];
+    snprintf(path, sizeof path, "/proc/%d/maps", pid);
+    FILE *f = fopen(path, "r");
+    if (!f || !realpath(prog_path, real))
+        return 0;
+    uint64_t base = 0;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long start, off;
+        char perms[8], file[PATH_MAX] = "";
+        if (sscanf(line, "%llx-%*x %7s %llx %*s %*s %4095s", &start, perms, &off, file) >= 3 &&
+            off == 0 && strcmp(file, real) == 0) {
+            base = start;
+            break;
+        }
+    }
+    fclose(f);
+    return base;
+}
+
+static void mark_dead(void)
+{
+    pid = 0;
+    pending_sig = 0;
+    load_bias = 0;
+}
+
+static int start_inferior(char **args)
+{
+    fflush(stdout);
+    fflush(stderr);
+    pid_t p = fork();
+    if (p < 0) {
+        perror("fork");
+        return -1;
+    }
+    if (p == 0) {
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        personality(ADDR_NO_RANDOMIZE);
+        execv(prog_path, args);
+        perror("execv");
+        _exit(127);
+    }
+    int st;
+    if (waitpid(p, &st, 0) < 0 || !WIFSTOPPED(st)) {
+        fprintf(stderr, "не удалось запустить %s\n", prog_path);
+        return -1;
+    }
+    pid = p;
+    ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_EXITKILL);
+    load_bias = elf_pie ? find_load_base() : 0;
+    return 0;
+}
+
+static void kill_inferior(void)
+{
+    if (!alive())
+        return;
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    mark_dead();
+}
+
+static int is_trap(int st)
+{
+    return WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP;
+}
+
+static void report_stop(int st)
+{
+    char loc[256];
+    if (WIFEXITED(st)) {
+        printf("Process exited with code %d\n", WEXITSTATUS(st));
+        mark_dead();
+        return;
+    }
+    if (WIFSIGNALED(st)) {
+        printf("Process terminated by signal %d (%s)\n", WTERMSIG(st), strsignal(WTERMSIG(st)));
+        mark_dead();
+        return;
+    }
+    if (!WIFSTOPPED(st))
+        return;
+    struct user_regs_struct r;
+    get_regs(&r);
+    int sig = WSTOPSIG(st);
+    if (sig == SIGTRAP) {
+        printf("Stopped at %s\n", fmt_loc(r.rip, loc, sizeof loc));
+        return;
+    }
+    pending_sig = sig;
+    printf("Program received signal %d (%s) at %s\n", sig, strsignal(sig),
+           fmt_loc(r.rip, loc, sizeof loc));
+}
+
+static int single_step(void)
+{
+    ptrace(PTRACE_SINGLESTEP, pid, 0, (void *)(long)pending_sig);
+    pending_sig = 0;
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return st;
+}
+
+static void resume(void)
+{
+    fflush(stdout);
+    ptrace(PTRACE_CONT, pid, 0, (void *)(long)pending_sig);
+    pending_sig = 0;
+    int st = 0;
+    waitpid(pid, &st, 0);
+    report_stop(st);
+}
+
+static int parse_value(const char *s, uint64_t *out)
+{
+    if (!s || !*s)
+        return -1;
+    if (s[0] == '$') {
+        int idx = reg_index(s + 1);
+        struct user_regs_struct r;
+        if (idx < 0 || !alive() || get_regs(&r) < 0)
+            return -1;
+        *out = *reg_ptr(&r, idx);
+        return 0;
+    }
+    if (isdigit((unsigned char)s[0])) {
+        char *end;
+        errno = 0;
+        unsigned long long v = strtoull(s, &end, 0);
+        if (*end || errno)
+            return -1;
+        *out = v;
+        return 0;
+    }
+    Sym *sy = sym_by_name(s);
+    if (!sy)
+        return -1;
+    *out = sy->addr + load_bias;
+    return 0;
+}
+
+static char **exec_args;
+
+static int need_alive(void)
+{
+    if (!alive())
+        printf("Программа не запущена.\n");
+    return alive();
+}
+
+static void cmd_run(void)
+{
+    if (alive()) {
+        printf("Программа уже запущена. Используйте continue или kill.\n");
+        return;
+    }
+    if (start_inferior(exec_args) < 0)
+        return;
+    resume();
+}
+
+static void cmd_step(char *arg)
+{
+    if (!need_alive())
+        return;
+    int n = arg ? atoi(arg) : 1;
+    if (n < 1)
+        n = 1;
+    int st = 0;
+    for (int i = 0; i < n; i++) {
+        st = single_step();
+        if (!is_trap(st))
+            break;
+    }
+    report_stop(st);
+}
+
+static void cmd_regs(char *arg)
+{
+    if (!need_alive())
+        return;
+    struct user_regs_struct r;
+    get_regs(&r);
+    if (arg) {
+        int idx = reg_index(arg[0] == '$' ? arg + 1 : arg);
+        if (idx < 0) {
+            printf("Неизвестный регистр: %s\n", arg);
+            return;
+        }
+        uint64_t v = *reg_ptr(&r, idx);
+        printf("%s = 0x%llx (%lld)\n", regtab[idx].name, (unsigned long long)v, (long long)v);
+        return;
+    }
+    for (size_t i = 0; i < NREGS; i++) {
+        uint64_t v = *reg_ptr(&r, (int)i);
+        printf("%-8s 0x%016llx  %lld\n", regtab[i].name, (unsigned long long)v, (long long)v);
+    }
+}
+
+static void cmd_setreg(char *name, char *val)
+{
+    if (!need_alive())
+        return;
+    int idx = name ? reg_index(name[0] == '$' ? name + 1 : name) : -1;
+    uint64_t v;
+    if (idx < 0 || parse_value(val, &v) < 0) {
+        printf("Использование: setreg <регистр> <значение>\n");
+        return;
+    }
+    struct user_regs_struct r;
+    get_regs(&r);
+    *reg_ptr(&r, idx) = v;
+    if (set_regs(&r) < 0)
+        perror("PTRACE_SETREGS");
+    else
+        printf("%s = 0x%llx\n", regtab[idx].name, (unsigned long long)v);
+}
+
+static void cmd_x(char *a, char *n_str)
+{
+    if (!need_alive())
+        return;
+    uint64_t addr;
+    if (parse_value(a, &addr) < 0) {
+        printf("Использование: x <адрес|символ|$рег> [байты]\n");
+        return;
+    }
+    size_t n = n_str ? (size_t)strtoul(n_str, NULL, 0) : 16;
+    if (n == 0 || n > 4096)
+        n = 16;
+    uint8_t *buf = malloc(n);
+    if (read_mem_user(addr, buf, n) < 0) {
+        printf("Не удалось прочитать память по адресу 0x%llx\n", (unsigned long long)addr);
+        free(buf);
+        return;
+    }
+    for (size_t i = 0; i < n; i += 16) {
+        Sym *s = sym_by_addr(addr + i);
+        printf("0x%llx", (unsigned long long)(addr + i));
+        if (s) {
+            uint64_t off = addr + i - s->addr - load_bias;
+            if (off)
+                printf(" <%s+0x%llx>", s->name, (unsigned long long)off);
+            else
+                printf(" <%s>", s->name);
+        }
+        printf(":");
+        for (size_t k = i; k < i + 16 && k < n; k++)
+            printf(" %02x", buf[k]);
+        printf("\n");
+    }
+    free(buf);
+}
+
+static void cmd_write(char *a, char **toks, int nt)
+{
+    if (!need_alive())
+        return;
+    uint64_t addr;
+    if (parse_value(a, &addr) < 0 || nt < 1) {
+        printf("Использование: write <адрес|символ> <байт> [байт...] (байты в hex)\n");
+        return;
+    }
+    uint8_t data[256];
+    int n = 0;
+    for (int i = 0; i < nt && n < (int)sizeof data; i++) {
+        char *end;
+        unsigned long v = strtoul(toks[i], &end, 16);
+        if (*end || v > 0xff) {
+            printf("Некорректный байт: %s\n", toks[i]);
+            return;
+        }
+        data[n++] = (uint8_t)v;
+    }
+    if (write_mem_user(addr, data, (size_t)n) < 0)
+        printf("Не удалось записать память по адресу 0x%llx\n", (unsigned long long)addr);
+    else
+        printf("Записано байт: %d\n", n);
+}
+
 static void cmd_symbols(char *filter)
 {
     for (size_t i = 0; i < nsyms; i++)
@@ -112,18 +519,39 @@ static void cmd_symbols(char *filter)
 static void cmd_help(void)
 {
     puts("Команды:\n"
+         "  run (r)                    запустить программу\n"
+         "  continue (c)               продолжить выполнение\n"
+         "  step [N] (s, si)           выполнить N инструкций (по умолчанию 1)\n"
+         "  regs [имя]                 показать регистры\n"
+         "  setreg <имя> <значение>    изменить регистр\n"
+         "  x <адрес|символ|$рег> [N]  показать N байт памяти (по умолчанию 16)\n"
+         "  write <адрес> <байты hex>  записать байты в память\n"
          "  symbols [подстрока]        символы из ELF\n"
+         "  kill                       завершить программу\n"
          "  quit (q)                   выйти");
 }
+
+#define MAX_TOK 300
 
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Использование: %s <программа>\n", argv[0]);
+        fprintf(stderr, "Использование: %s <программа> [аргументы...]\n", argv[0]);
         return 2;
     }
-    if (load_elf(argv[1]) < 0)
+    static char pathbuf[PATH_MAX];
+    if (strchr(argv[1], '/'))
+        snprintf(pathbuf, sizeof pathbuf, "%s", argv[1]);
+    else
+        snprintf(pathbuf, sizeof pathbuf, "./%s", argv[1]);
+    prog_path = pathbuf;
+    if (load_elf(prog_path) < 0)
         return 1;
+    exec_args = calloc((size_t)argc + 1, sizeof(char *));
+    exec_args[0] = pathbuf;
+    for (int i = 2; i < argc; i++)
+        exec_args[i - 1] = argv[i];
+
     printf("Reading symbols from %s\n", argv[1]);
     int tty = isatty(STDIN_FILENO);
     char line[1024];
@@ -137,22 +565,49 @@ int main(int argc, char **argv)
         line[strcspn(line, "\r\n")] = 0;
         if (!tty)
             printf("(dbg) %s\n", line);
-        char *cmd = strtok(line, " \t");
-        char *arg = cmd ? strtok(NULL, " \t") : NULL;
-        if (!cmd || cmd[0] == '#')
+        char *tok[MAX_TOK];
+        int nt = 0;
+        for (char *p = strtok(line, " \t"); p && nt < MAX_TOK; p = strtok(NULL, " \t"))
+            tok[nt++] = p;
+        if (nt == 0 || tok[0][0] == '#')
             continue;
-        if (!strcmp(cmd, "quit") || !strcmp(cmd, "q"))
+        const char *c = tok[0];
+        char *a1 = nt > 1 ? tok[1] : NULL, *a2 = nt > 2 ? tok[2] : NULL;
+
+        if (!strcmp(c, "quit") || !strcmp(c, "q"))
             break;
-        else if (!strcmp(cmd, "help") || !strcmp(cmd, "h"))
+        else if (!strcmp(c, "help") || !strcmp(c, "h"))
             cmd_help();
-        else if (!strcmp(cmd, "symbols"))
-            cmd_symbols(arg);
-        else
-            printf("Неизвестная команда: %s (help — список команд)\n", cmd);
+        else if (!strcmp(c, "run") || !strcmp(c, "r"))
+            cmd_run();
+        else if (!strcmp(c, "continue") || !strcmp(c, "c")) {
+            if (need_alive())
+                resume();
+        } else if (!strcmp(c, "step") || !strcmp(c, "s") || !strcmp(c, "si"))
+            cmd_step(a1);
+        else if (!strcmp(c, "regs") || !strcmp(c, "reg"))
+            cmd_regs(a1);
+        else if (!strcmp(c, "setreg"))
+            cmd_setreg(a1, a2);
+        else if (!strcmp(c, "x"))
+            cmd_x(a1, a2);
+        else if (!strcmp(c, "write"))
+            cmd_write(a1, tok + 2, nt > 2 ? nt - 2 : 0);
+        else if (!strcmp(c, "symbols"))
+            cmd_symbols(a1);
+        else if (!strcmp(c, "kill")) {
+            if (need_alive()) {
+                kill_inferior();
+                printf("Process killed\n");
+            }
+        } else
+            printf("Неизвестная команда: %s (help — список команд)\n", c);
         fflush(stdout);
     }
+    kill_inferior();
     for (size_t i = 0; i < nsyms; i++)
         free(syms[i].name);
     free(syms);
+    free(exec_args);
     return 0;
 }
