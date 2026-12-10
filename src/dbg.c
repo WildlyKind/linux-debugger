@@ -1,5 +1,3 @@
-Dbg
- · C
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <elf.h>
@@ -211,14 +209,100 @@ static int write_mem_raw(uint64_t addr, const void *buf, size_t n)
     return 0;
 }
 
+#define MAX_BP 64
+typedef struct {
+    int id;
+    int used;
+    Sym *sym;
+    uint64_t raw;
+    uint64_t addr;
+    uint8_t orig;
+    int inserted;
+} Bp;
+
+static Bp bps[MAX_BP];
+static int next_bp_id = 1;
+
+static int read_mem_user(uint64_t addr, void *buf, size_t n);
+
+static void frame_layout(uint64_t fn, int *endbr, int *has_frame)
+{
+    uint8_t b[8] = {0};
+    *endbr = *has_frame = 0;
+    if (read_mem_user(fn, b, sizeof b) < 0)
+        return;
+    int o = 0;
+    if (b[0] == 0xf3 && b[1] == 0x0f && b[2] == 0x1e && b[3] == 0xfa) {
+        *endbr = 4;
+        o = 4;
+    }
+    if (b[o] == 0x55 && b[o + 1] == 0x48 && b[o + 2] == 0x89 && b[o + 3] == 0xe5)
+        *has_frame = 1;
+}
+
+static void resolve_bp(Bp *b)
+{
+    if (!b->sym) {
+        b->addr = b->raw;
+        return;
+    }
+    uint64_t a = b->sym->addr + load_bias;
+    if (b->sym->is_func) {
+        int e, f;
+        frame_layout(a, &e, &f);
+        if (f)
+            a += (uint64_t)e + 4;
+    }
+    b->addr = a;
+}
+
+static int bp_insert(Bp *b)
+{
+    uint8_t cc = 0xCC;
+    if (b->inserted)
+        return 0;
+    if (read_mem_raw(b->addr, &b->orig, 1) < 0 || write_mem_raw(b->addr, &cc, 1) < 0)
+        return -1;
+    b->inserted = 1;
+    return 0;
+}
+
+static void bp_remove(Bp *b)
+{
+    if (b->inserted) {
+        write_mem_raw(b->addr, &b->orig, 1);
+        b->inserted = 0;
+    }
+}
+
+static Bp *bp_at(uint64_t addr)
+{
+    for (int i = 0; i < MAX_BP; i++)
+        if (bps[i].used && bps[i].inserted && bps[i].addr == addr)
+            return &bps[i];
+    return NULL;
+}
+
 static int read_mem_user(uint64_t addr, void *buf, size_t n)
 {
-    return read_mem_raw(addr, buf, n);
+    if (read_mem_raw(addr, buf, n) < 0)
+        return -1;
+    for (int i = 0; i < MAX_BP; i++)
+        if (bps[i].used && bps[i].inserted && bps[i].addr >= addr && bps[i].addr < addr + n)
+            ((uint8_t *)buf)[bps[i].addr - addr] = bps[i].orig;
+    return 0;
 }
 
 static int write_mem_user(uint64_t addr, const uint8_t *data, size_t n)
 {
-    return write_mem_raw(addr, data, n);
+    for (size_t i = 0; i < n; i++) {
+        Bp *b = bp_at(addr + i);
+        if (b)
+            b->orig = data[i];
+        else if (write_mem_raw(addr + i, &data[i], 1) < 0)
+            return -1;
+    }
+    return 0;
 }
 
 static int alive(void)
@@ -252,6 +336,8 @@ static void mark_dead(void)
     pid = 0;
     pending_sig = 0;
     load_bias = 0;
+    for (int i = 0; i < MAX_BP; i++)
+        bps[i].inserted = 0;
 }
 
 static int start_inferior(char **args)
@@ -295,7 +381,7 @@ static int is_trap(int st)
     return WIFSTOPPED(st) && WSTOPSIG(st) == SIGTRAP;
 }
 
-static void report_stop(int st)
+static void report_stop(int st, int is_step)
 {
     char loc[256];
     if (WIFEXITED(st)) {
@@ -314,7 +400,14 @@ static void report_stop(int st)
     get_regs(&r);
     int sig = WSTOPSIG(st);
     if (sig == SIGTRAP) {
-        printf("Stopped at %s\n", fmt_loc(r.rip, loc, sizeof loc));
+        Bp *b = is_step ? NULL : bp_at(r.rip - 1);
+        if (b) {
+            r.rip -= 1;
+            set_regs(&r);
+            printf("Breakpoint %d, %s\n", b->id, fmt_loc(r.rip, loc, sizeof loc));
+        } else {
+            printf("Stopped at %s\n", fmt_loc(r.rip, loc, sizeof loc));
+        }
         return;
     }
     pending_sig = sig;
@@ -324,21 +417,37 @@ static void report_stop(int st)
 
 static int single_step(void)
 {
+    struct user_regs_struct r;
+    get_regs(&r);
+    Bp *b = bp_at(r.rip);
+    if (b)
+        bp_remove(b);
     ptrace(PTRACE_SINGLESTEP, pid, 0, (void *)(long)pending_sig);
     pending_sig = 0;
     int st = 0;
     waitpid(pid, &st, 0);
+    if (b && WIFSTOPPED(st))
+        bp_insert(b);
     return st;
 }
 
 static void resume(void)
 {
+    struct user_regs_struct r;
+    get_regs(&r);
+    if (bp_at(r.rip)) {
+        int st = single_step();
+        if (!is_trap(st)) {
+            report_stop(st, 1);
+            return;
+        }
+    }
     fflush(stdout);
     ptrace(PTRACE_CONT, pid, 0, (void *)(long)pending_sig);
     pending_sig = 0;
     int st = 0;
     waitpid(pid, &st, 0);
-    report_stop(st);
+    report_stop(st, 0);
 }
 
 static int parse_value(const char *s, uint64_t *out)
@@ -378,6 +487,89 @@ static int need_alive(void)
     return alive();
 }
 
+static void cmd_break(char *arg)
+{
+    if (!arg) {
+        printf("Использование: break <функция|*адрес>\n");
+        return;
+    }
+    Bp *b = NULL;
+    for (int i = 0; i < MAX_BP && !b; i++)
+        if (!bps[i].used)
+            b = &bps[i];
+    if (!b) {
+        printf("Слишком много точек останова.\n");
+        return;
+    }
+    memset(b, 0, sizeof *b);
+    if (arg[0] == '*') {
+        if (parse_value(arg + 1, &b->raw) < 0) {
+            printf("Не удалось разобрать адрес: %s\n", arg + 1);
+            return;
+        }
+    } else {
+        b->sym = sym_by_name(arg);
+        if (!b->sym || !b->sym->is_func) {
+            printf("Функция \"%s\" не найдена.\n", arg);
+            b->sym = NULL;
+            return;
+        }
+    }
+    b->used = 1;
+    b->id = next_bp_id++;
+    char loc[256];
+    if (alive()) {
+        resolve_bp(b);
+        if (bp_insert(b) < 0) {
+            printf("Не удалось записать int3 по адресу 0x%llx\n", (unsigned long long)b->addr);
+            b->used = 0;
+            return;
+        }
+        printf("Breakpoint %d at 0x%llx (%s)\n", b->id, (unsigned long long)b->addr,
+               fmt_loc(b->addr, loc, sizeof loc));
+    } else if (b->sym) {
+        printf("Breakpoint %d on %s (будет установлена при запуске)\n", b->id, b->sym->name);
+    } else {
+        printf("Breakpoint %d at 0x%llx (будет установлена при запуске)\n", b->id,
+               (unsigned long long)b->raw);
+    }
+}
+
+static void cmd_delete(char *arg)
+{
+    int id = arg ? atoi(arg) : 0;
+    for (int i = 0; i < MAX_BP; i++) {
+        if (bps[i].used && bps[i].id == id) {
+            if (alive())
+                bp_remove(&bps[i]);
+            bps[i].used = 0;
+            printf("Breakpoint %d deleted\n", id);
+            return;
+        }
+    }
+    printf("Нет точки останова с номером %s\n", arg ? arg : "?");
+}
+
+static void cmd_info_break(void)
+{
+    int any = 0;
+    char loc[256];
+    for (int i = 0; i < MAX_BP; i++) {
+        if (!bps[i].used)
+            continue;
+        any = 1;
+        if (alive())
+            printf("%d  0x%llx  %s\n", bps[i].id, (unsigned long long)bps[i].addr,
+                   fmt_loc(bps[i].addr, loc, sizeof loc));
+        else if (bps[i].sym)
+            printf("%d  <pending>  %s\n", bps[i].id, bps[i].sym->name);
+        else
+            printf("%d  0x%llx  <pending>\n", bps[i].id, (unsigned long long)bps[i].raw);
+    }
+    if (!any)
+        printf("Точек останова нет.\n");
+}
+
 static void cmd_run(void)
 {
     if (alive()) {
@@ -386,6 +578,13 @@ static void cmd_run(void)
     }
     if (start_inferior(exec_args) < 0)
         return;
+    for (int i = 0; i < MAX_BP; i++) {
+        if (!bps[i].used)
+            continue;
+        resolve_bp(&bps[i]);
+        if (bp_insert(&bps[i]) < 0)
+            printf("Предупреждение: не удалось установить точку %d\n", bps[i].id);
+    }
     resume();
 }
 
@@ -402,7 +601,7 @@ static void cmd_step(char *arg)
         if (!is_trap(st))
             break;
     }
-    report_stop(st);
+    report_stop(st, 1);
 }
 
 static void cmd_regs(char *arg)
@@ -519,6 +718,9 @@ static void cmd_symbols(char *filter)
 static void cmd_help(void)
 {
     puts("Команды:\n"
+         "  break <функция|*адрес>     поставить точку останова\n"
+         "  info break                 список точек останова\n"
+         "  delete <N>                 удалить точку останова\n"
          "  run (r)                    запустить программу\n"
          "  continue (c)               продолжить выполнение\n"
          "  step [N] (s, si)           выполнить N инструкций (по умолчанию 1)\n"
@@ -578,6 +780,12 @@ int main(int argc, char **argv)
             break;
         else if (!strcmp(c, "help") || !strcmp(c, "h"))
             cmd_help();
+        else if (!strcmp(c, "break") || !strcmp(c, "b"))
+            cmd_break(a1);
+        else if (!strcmp(c, "info") && a1 && !strcmp(a1, "break"))
+            cmd_info_break();
+        else if (!strcmp(c, "delete") || !strcmp(c, "d"))
+            cmd_delete(a1);
         else if (!strcmp(c, "run") || !strcmp(c, "r"))
             cmd_run();
         else if (!strcmp(c, "continue") || !strcmp(c, "c")) {
