@@ -209,6 +209,11 @@ static int write_mem_raw(uint64_t addr, const void *buf, size_t n)
     return 0;
 }
 
+static int read_u64(uint64_t addr, uint64_t *out)
+{
+    return read_mem_raw(addr, out, sizeof(*out));
+}
+
 #define MAX_BP 64
 typedef struct {
     int id;
@@ -707,6 +712,54 @@ static void cmd_write(char *a, char **toks, int nt)
         printf("Записано байт: %d\n", n);
 }
 
+static void print_frame(int n, uint64_t pc, int use_prev)
+{
+    char loc[256];
+    Sym *s = sym_by_addr(use_prev ? pc - 1 : pc);
+    if (s) {
+        uint64_t off = pc - s->addr - load_bias;
+        if (off)
+            snprintf(loc, sizeof loc, "%s+0x%llx", s->name, (unsigned long long)off);
+        else
+            snprintf(loc, sizeof loc, "%s", s->name);
+    } else {
+        snprintf(loc, sizeof loc, "??");
+    }
+    printf("#%-2d 0x%016llx in %s\n", n, (unsigned long long)pc, loc);
+}
+
+static void cmd_bt(void)
+{
+    if (!need_alive())
+        return;
+    struct user_regs_struct r;
+    get_regs(&r);
+    print_frame(0, r.rip, 0);
+    Sym *cur = sym_by_addr(r.rip);
+    uint64_t ret, caller_fp, fp = r.rbp;
+    int ok;
+    int e = 0, f = 0;
+    uint64_t start = cur ? cur->addr + load_bias : 0;
+    if (cur)
+        frame_layout(start, &e, &f);
+    if (cur && f && r.rip <= start + (uint64_t)e) {
+        ok = read_u64(r.rsp, &ret) == 0;
+        caller_fp = r.rbp;
+    } else if (cur && f && r.rip == start + (uint64_t)e + 1) {
+        ok = read_u64(r.rsp + 8, &ret) == 0 && read_u64(r.rsp, &caller_fp) == 0;
+    } else {
+        ok = read_u64(fp + 8, &ret) == 0 && read_u64(fp, &caller_fp) == 0;
+    }
+    for (int n = 1; ok && cur && strcmp(cur->name, "main") != 0 && n < 64; n++) {
+        print_frame(n, ret, 1);
+        cur = sym_by_addr(ret - 1);
+        fp = caller_fp;
+        if (!cur || fp == 0)
+            break;
+        ok = read_u64(fp + 8, &ret) == 0 && read_u64(fp, &caller_fp) == 0;
+    }
+}
+
 static void cmd_symbols(char *filter)
 {
     for (size_t i = 0; i < nsyms; i++)
@@ -728,6 +781,7 @@ static void cmd_help(void)
          "  setreg <имя> <значение>    изменить регистр\n"
          "  x <адрес|символ|$рег> [N]  показать N байт памяти (по умолчанию 16)\n"
          "  write <адрес> <байты hex>  записать байты в память\n"
+         "  bt                         бэктрейс\n"
          "  symbols [подстрока]        символы из ELF\n"
          "  kill                       завершить программу\n"
          "  quit (q)                   выйти");
@@ -801,6 +855,8 @@ int main(int argc, char **argv)
             cmd_x(a1, a2);
         else if (!strcmp(c, "write"))
             cmd_write(a1, tok + 2, nt > 2 ? nt - 2 : 0);
+        else if (!strcmp(c, "bt"))
+            cmd_bt();
         else if (!strcmp(c, "symbols"))
             cmd_symbols(a1);
         else if (!strcmp(c, "kill")) {
