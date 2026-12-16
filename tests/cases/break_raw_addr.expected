@@ -1,0 +1,26 @@
+Reading symbols from tests/bin/fact
+(dbg) # prog: fact
+(dbg) break *factorial
+Breakpoint 1 at 0xADDR (будет установлена при запуске)
+(dbg) run
+start
+Breakpoint 1, factorial
+(dbg) x factorial 4
+0xADDR <factorial>: 55 48 89 e5
+(dbg) bt
+#0  0xADDR in factorial
+#1  0xADDR in main+OFF
+(dbg) reg rdi
+rdi = 0x4 (4)
+(dbg) continue
+Breakpoint 1, factorial
+(dbg) reg rdi
+rdi = 0x3 (3)
+(dbg) bt
+#0  0xADDR in factorial
+#1  0xADDR in factorial+OFF
+#2  0xADDR in main+OFF
+(dbg) kill
+Process killed
+(dbg) bt
+Программа не запущена.

@@ -1,0 +1,24 @@
+Reading symbols from tests/bin/nested
+(dbg) # prog: nested
+(dbg) symbols main
+0xADDR  FUNC    main
+(dbg) break nosuchfunc
+Функция "nosuchfunc" не найдена.
+(dbg) help
+Команды:
+  break <функция|*адрес>     поставить точку останова
+  info break                 список точек останова
+  delete <N>                 удалить точку останова
+  run (r)                    запустить программу
+  continue (c)               продолжить выполнение
+  step [N] (s, si)           выполнить N инструкций (по умолчанию 1)
+  regs [имя]                 показать регистры
+  setreg <имя> <значение>    изменить регистр
+  x <адрес|символ|$рег> [N]  показать N байт памяти (по умолчанию 16)
+  write <адрес> <байты hex>  записать байты в память
+  bt                         бэктрейс
+  symbols [подстрока]        символы из ELF
+  kill                       завершить программу
+  quit (q)                   выйти
+(dbg) foo
+Неизвестная команда: foo (help — список команд)

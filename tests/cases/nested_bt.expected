@@ -1,0 +1,16 @@
+Reading symbols from tests/bin/nested
+(dbg) # prog: nested
+(dbg) break c
+Breakpoint 1 on c (будет установлена при запуске)
+(dbg) run
+Breakpoint 1, c+OFF
+(dbg) bt
+#0  0xADDR in c+OFF
+#1  0xADDR in b+OFF
+#2  0xADDR in a+OFF
+#3  0xADDR in main+OFF
+(dbg) reg rdi
+rdi = 0x3 (3)
+(dbg) continue
+result=6 depth=3
+Process exited with code 3

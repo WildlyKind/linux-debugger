@@ -1,0 +1,29 @@
+Reading symbols from tests/bin/fact
+(dbg) # prog: fact
+(dbg) break factorial
+Breakpoint 1 on factorial (будет установлена при запуске)
+(dbg) info break
+1  <pending>  factorial
+(dbg) run
+start
+Breakpoint 1, factorial+OFF
+(dbg) reg rdi
+rdi = 0x4 (4)
+(dbg) bt
+#0  0xADDR in factorial+OFF
+#1  0xADDR in main+OFF
+(dbg) continue
+Breakpoint 1, factorial+OFF
+(dbg) reg rdi
+rdi = 0x3 (3)
+(dbg) continue
+Breakpoint 1, factorial+OFF
+(dbg) reg rdi
+rdi = 0x2 (2)
+(dbg) delete 1
+Breakpoint 1 deleted
+(dbg) info break
+Точек останова нет.
+(dbg) continue
+factorial=24 counter=6
+Process exited with code 0

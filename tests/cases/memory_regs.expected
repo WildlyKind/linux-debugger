@@ -1,0 +1,20 @@
+Reading symbols from tests/bin/fact
+(dbg) # prog: fact
+(dbg) break main
+Breakpoint 1 on main (будет установлена при запуске)
+(dbg) run
+Breakpoint 1, main+OFF
+(dbg) x counter 4
+0xADDR <counter>: 05 00 00 00
+(dbg) write counter 2a 0 0 0
+Записано байт: 4
+(dbg) x counter 4
+0xADDR <counter>: 2a 00 00 00
+(dbg) setreg rax 0x1234
+rax = 0x1234
+(dbg) reg rax
+rax = 0x1234 (4660)
+(dbg) continue
+start
+factorial=24 counter=43
+Process exited with code 0

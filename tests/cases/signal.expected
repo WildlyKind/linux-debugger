@@ -1,0 +1,14 @@
+Reading symbols from tests/bin/segv
+(dbg) # prog: segv
+(dbg) break crash
+Breakpoint 1 on crash (будет установлена при запуске)
+(dbg) run
+before crash
+Breakpoint 1, crash+OFF
+(dbg) bt
+#0  0xADDR in crash+OFF
+#1  0xADDR in main+OFF
+(dbg) continue
+Program received signal 11 (Segmentation fault) at crash+OFF
+(dbg) continue
+Process terminated by signal 11 (Segmentation fault)
