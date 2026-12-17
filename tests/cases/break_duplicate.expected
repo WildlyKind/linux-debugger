@@ -1,0 +1,20 @@
+Reading symbols from tests/bin/fact
+(dbg) # prog: fact
+(dbg) break factorial
+Breakpoint 1 on factorial (будет установлена при запуске)
+(dbg) break factorial
+Точка останова 1 уже задана для этого места
+(dbg) run
+start
+Breakpoint 1, factorial+OFF
+(dbg) break factorial
+Точка останова 1 уже стоит по адресу 0xADDR
+(dbg) break *factorial
+Breakpoint 2 at 0xADDR (factorial)
+(dbg) info break
+1  0xADDR  factorial+OFF
+2  0xADDR  factorial
+(dbg) delete 1
+Breakpoint 1 deleted
+(dbg) continue
+Breakpoint 2, factorial

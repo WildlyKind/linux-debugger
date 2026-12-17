@@ -520,11 +520,27 @@ static void cmd_break(char *arg)
             return;
         }
     }
-    b->used = 1;
-    b->id = next_bp_id++;
     char loc[256];
     if (alive()) {
         resolve_bp(b);
+        Bp *dup = bp_at(b->addr);
+        if (dup) {
+            printf("Точка останова %d уже стоит по адресу 0x%llx\n", dup->id,
+                   (unsigned long long)b->addr);
+            return;
+        }
+    } else {
+        for (int i = 0; i < MAX_BP; i++) {
+            Bp *o = &bps[i];
+            if (o != b && o->used && o->sym == b->sym && (b->sym || o->raw == b->raw)) {
+                printf("Точка останова %d уже задана для этого места\n", o->id);
+                return;
+            }
+        }
+    }
+    b->used = 1;
+    b->id = next_bp_id++;
+    if (alive()) {
         if (bp_insert(b) < 0) {
             printf("Не удалось записать int3 по адресу 0x%llx\n", (unsigned long long)b->addr);
             b->used = 0;
@@ -587,6 +603,10 @@ static void cmd_run(void)
         if (!bps[i].used)
             continue;
         resolve_bp(&bps[i]);
+        if (bp_at(bps[i].addr)) {
+            printf("Предупреждение: точка %d совпадает с уже установленной\n", bps[i].id);
+            continue;
+        }
         if (bp_insert(&bps[i]) < 0)
             printf("Предупреждение: не удалось установить точку %d\n", bps[i].id);
     }
